@@ -2,7 +2,6 @@ package main
 
 import (
 	"errors"
-	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -15,7 +14,7 @@ type exporter struct {
 }
 
 func (e *exporter) TailscaleNodeName() string {
-	return fmt.Sprintf("tailmon/%s/%s", e.name, e.hostname)
+	return tailmonPrefix + e.name + "/" + e.hostname
 }
 
 // newExporter takes a name like "node-exporter:9100"
@@ -28,7 +27,7 @@ func newExporter(value string) (exporter, error) {
 		return ep, errors.New("use name-exporter:port format")
 	}
 
-	port, err := strconv.ParseInt(portStr, 10, 64)
+	port, err := strconv.Atoi(portStr)
 	if err != nil {
 		return ep, err
 	}
@@ -39,7 +38,7 @@ func newExporter(value string) (exporter, error) {
 	}
 
 	ep.name = name
-	ep.port = int(port)
+	ep.port = port
 	ep.hostname = hostname
 	return ep, nil
 }

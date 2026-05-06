@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
 	"strings"
@@ -13,19 +12,24 @@ import (
 	"unicode"
 
 	"go.uber.org/zap"
+	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 	taillogger "tailscale.com/types/logger"
 )
 
 type Server struct {
-	Logger     *zap.Logger
-	Name       string
-	ControlURL string
-	StateDir   string
-	Debug      bool
-	tailnet    *tsnet.Server
-	cancel     context.CancelFunc
-	initOnce   sync.Once
+	Logger      *zap.Logger
+	Name        string
+	ControlURL  string
+	StateDir    string
+	Debug       bool
+	tailnet     *tsnet.Server
+	cancel      context.CancelFunc
+	srvCtx      context.Context
+	srvCancel   context.CancelFunc
+	initOnce    sync.Once
+	running     chan struct{}
+	runningOnce sync.Once
 }
 
 func sanitize(path string) string {
@@ -47,6 +51,8 @@ func (s *Server) init() {
 	if s.StateDir == "" {
 		s.StateDir = "."
 	}
+	s.srvCtx, s.srvCancel = context.WithCancel(context.Background())
+	s.running = make(chan struct{})
 	s.Logger.Debug("tshttp init")
 
 	var logf taillogger.Logf
@@ -57,7 +63,7 @@ func (s *Server) init() {
 	}
 
 	dir := fmt.Sprintf("%s/data-%s", s.StateDir, sanitize(s.Name))
-	if err := os.MkdirAll(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		s.Logger.Fatal("unable to create state dir", zap.Error(err))
 	}
 
@@ -66,64 +72,119 @@ func (s *Server) init() {
 		Hostname:   s.Name,
 		ControlURL: s.ControlURL,
 		Logf:       logf,
+		UserLogf:   logf, // NOTE: UserLogf is intended to be seen by the user, but it is spammy
 	}
 }
 
-// Tailnet returns the tsnet.Server which you might want access to
-// before calling Start(handler) -- for example if your http handler uses
-// the tailnet client.
-func (s *Server) Tailnet() *tsnet.Server {
-	s.initOnce.Do(s.init)
-	return s.tailnet
+func logAuthURL(logger *zap.Logger, authURL string) chan struct{} {
+	stop := make(chan struct{})
+	go func() {
+		logger.Error("Needs authentication", zap.String("url", authURL))
+		t := time.NewTicker(30 * time.Second)
+		defer t.Stop()
+		for {
+			select {
+			case <-t.C:
+				logger.Error("Needs authentication", zap.String("url", authURL))
+			case <-stop:
+				return
+			}
+		}
+	}()
+	return stop
 }
 
-// Start brings up the tailnet and starts serving HTTP on port 80.
-// When authentication is needed to continue, a repeating log message
-// will be output.  Use Shutdown when ready to stop HTTP and the tailnet.
-func (s *Server) Start(handler http.Handler) error {
-	s.initOnce.Do(s.init)
-
+// authenticate watches the IPN bus and logs auth and running events.
+func (s *Server) authenticate() {
 	logger := s.Logger
-
-	logger.Info("tailnet starting")
-
-	// Helper to show AuthURL when necessary.
 	go func() {
 		lc, err := s.tailnet.LocalClient()
 		if err != nil {
 			logger.Error("LocalClient", zap.Error(err))
 			return
 		}
-		for ; ; time.Sleep(1 * time.Second) {
-			// TODO: There should be a context to cancel to stop this goroutine.
-			ss, err := lc.StatusWithoutPeers(context.Background())
+		watcher, err := lc.WatchIPNBus(s.srvCtx, ipn.NotifyInitialState)
+		if err != nil {
+			if s.srvCtx.Err() == nil {
+				logger.Error("WatchIPNBus", zap.Error(err))
+			}
+			return
+		}
+		defer watcher.Close()
+		var authStop chan struct{}
+		stopAuthReminder := func() {
+			if authStop != nil {
+				close(authStop)
+				authStop = nil
+			}
+		}
+		defer stopAuthReminder()
+		for {
+			n, err := watcher.Next()
 			if err != nil {
-				logger.Error("StatusWithoutPeers", zap.Error(err))
-				continue
-			}
-			logger.Debug("status",
-				zap.String("BackendState", ss.BackendState),
-				zap.Strings("Health", ss.Health),
-				zap.String("AuthURL", ss.AuthURL),
-			)
-			if ss.BackendState == "Running" {
-				var ips []string
-				for _, ip := range ss.TailscaleIPs {
-					ips = append(ips, ip.String())
+				if s.srvCtx.Err() == nil {
+					logger.Error("WatchIPNBus", zap.Error(err))
 				}
-				logger.Info("tailnet running",
-					zap.String("id", fmt.Sprintf("%v", ss.Self.ID)),
-					zap.String("dns", ss.Self.DNSName),
-					zap.Strings("ips", ips),
-				)
-				// TODO: Instead of exiting, keep this goroutine around and log error events.
-				break
+				return
 			}
-			if ss.AuthURL != "" {
-				logger.Error("Needs authentication", zap.String("url", ss.AuthURL))
+			if n.BrowseToURL != nil && *n.BrowseToURL != "" {
+				stopAuthReminder()
+				authStop = logAuthURL(logger, *n.BrowseToURL)
+			}
+			if n.State != nil && *n.State == ipn.Running {
+				stopAuthReminder()
+				s.runningOnce.Do(func() { close(s.running) })
+				ss, err := lc.StatusWithoutPeers(context.Background())
+				if err == nil {
+					var ips []string
+					for _, ip := range ss.TailscaleIPs {
+						ips = append(ips, ip.String())
+					}
+					logger.Info("tailnet running",
+						zap.String("id", fmt.Sprintf("%v", ss.Self.ID)),
+						zap.String("dns", ss.Self.DNSName),
+						zap.Strings("ips", ips),
+					)
+				} else {
+					logger.Info("tailnet running")
+				}
 			}
 		}
 	}()
+}
+
+// WaitUntilRunning blocks until the tailnet backend reaches the Running
+// state. Returns ctx.Err() if the context is cancelled before that happens.
+// authenticate() must be running to signal the transition.
+func (s *Server) WaitUntilRunning(ctx context.Context) error {
+	s.initOnce.Do(s.init)
+	select {
+	case <-s.running:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Tailnet returns the tsnet.Server which you might want access to
+// before calling Serve(handler) -- for example if your http handler uses
+// the tailnet client.
+func (s *Server) Tailnet() *tsnet.Server {
+	s.initOnce.Do(s.init)
+	return s.tailnet
+}
+
+// Serve brings up the tailnet and starts serving HTTP on port 80.
+// When authentication is needed to continue, a repeating log message
+// will be output.  Use Shutdown when ready to stop HTTP and the tailnet.
+func (s *Server) Serve(handler http.Handler) error {
+	s.initOnce.Do(s.init)
+
+	logger := s.Logger
+
+	logger.Info("tailnet starting")
+
+	s.authenticate()
 
 	logger.Debug("listen", zap.Int("port", 80))
 
@@ -134,16 +195,14 @@ func (s *Server) Start(handler http.Handler) error {
 
 	httpsrv := &http.Server{
 		Handler:      handler,
-		ErrorLog:     zap.NewStdLog(s.Logger.Named("http.Server")),
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 		IdleTimeout:  5 * time.Second,
 	}
-
-	// NOTE: BUG workaround: This server is leaving connections open despite the IdleTimeout.
-	//  This manifests itself as memory leaks and thousands of waiting goroutines.
-	//
-	// Until idle connections are town down properly, force one request per connection.
+	if stdlogger, err := zap.NewStdLogAt(logger.Named("http"), zap.ErrorLevel); err == nil {
+		httpsrv.ErrorLog = stdlogger
+	}
+	// Connections stay open despite IdleTimeout (proxy not reusing connections), so force one per connection.
 	httpsrv.SetKeepAlivesEnabled(false)
 
 	s.cancel = func() {
@@ -158,18 +217,24 @@ func (s *Server) Start(handler http.Handler) error {
 	go func() {
 		logger.Debug("serving", zap.Int("port", 80))
 		err = httpsrv.Serve(listen)
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("http.Serve", zap.Error(err))
-		} else {
+		switch {
+		case err == nil:
+			fallthrough
+		case errors.Is(err, http.ErrServerClosed):
 			logger.Info("shutting down")
+		default:
+			logger.Error("http.Serve", zap.Error(err))
 		}
 	}()
 
 	return nil
 }
 
-// Shutdown is safe to call anytime after Start() has returned.
+// Shutdown is safe to call anytime after Serve() has returned.
 func (s *Server) Shutdown() {
+	if s.srvCancel != nil {
+		s.srvCancel()
+	}
 	if s.cancel != nil {
 		s.cancel()
 	}
